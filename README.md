@@ -61,14 +61,14 @@ agent creates draft posts for human review.
 | 1 | Internal team / Sony | Sends (or forwards) email to `agent@naughtythings.com.hk`, including CC |
 | 2 | App | Polls the inbox every 60s, picks up new messages |
 | 3 | AI agent | Parses date, platform, title, people mentioned |
-| 4 | AI agent | Places posts with a concrete target launch date on the calendar; undated posts remain in `staging` |
+| 4 | AI agent | Places posts on the target launch date, or the email received date in Hong Kong when launch is ASAP, TBC, or missing |
 | 5 | Sam / PIC | Opens calendar, reviews the new chip |
 | 6 | Sam / PIC | Assigns internal PIC, client PIC, internal assignee, sets real status |
 | 7 | Designer / copywriter | Works the post, moves it through statuses |
 | 8 | Sam | Schedules / posts |
 
 **Nothing auto-publishes.** Clearly dated email tasks go to `client_review` or
-`in_progress` on the calendar. Uncertain or undated tasks stay in `staging`.
+`in_progress` on the calendar. Tasks without a concrete target launch date use the email received date and remain `in_progress` for review. First-draft deadlines are stored separately in email metadata and never used as launch dates.
 Viewers can follow every task status, but internal notes, email contents, and
 draft copy remain private.
 

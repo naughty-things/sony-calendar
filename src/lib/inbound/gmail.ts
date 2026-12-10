@@ -11,10 +11,11 @@ import { JWT } from 'google-auth-library';
 import { createAdminClient } from '@/lib/supabase/server';
 import { parseEmail } from '@/lib/ai/parseEmail';
 import { htmlTablesToMarkdown } from '@/lib/ai/htmlTable';
+import { planningDateRows } from '@/lib/ai/tableDates';
 import { normalizeCategories, normalizePlatforms } from '@/lib/types';
 import { inferEffectiveFrom, normalizeMentionedPeople } from '@/lib/emailParticipants';
 import { isTrustedEnvelopeSender } from '@/lib/inbound/senderPolicy';
-import { routeEmailPost } from '@/lib/inbound/routing';
+import { receivedCalendarDate, routeEmailPost } from '@/lib/inbound/routing';
 import { resolveInternalPic } from '@/lib/assignmentOptions';
 import { buildThreadUpdate, matchThreadPost, normalizeThreadSubject, type ThreadPost } from './reconcile';
 
@@ -240,27 +241,15 @@ function bodyFromPayload(payload: gmail_v1.Schema$MessagePart | undefined): stri
     plain.sort((a, b) => a.data.length - b.data.length);
     const plainText = Buffer.from(plain[0].data, 'base64').toString('utf8');
 
-    // SONU's heuristic: if the plain-text body contains a table-like
-    // structure (rows of column-data separated by blank lines, like
-    // the MSS Workshop email forward) AND the email also has an HTML
-    // part, PREFER the HTML-converted version. The plain-text Gmail
-    // rendering strips <table>/<tr>/<td> and especially loses
-    // rowspan information — when a cell uses rowspan="5" to label
-    // multiple rows with the same value (e.g. "Request Date: 10 Jun"
-    // applied to all 5 posts in Jennifer's MSS table), the AI then
-    // misaligns column headers and reads the wrong date for each row.
-    //
-    // We detect a "table-like" plain-text body by looking for the
-    // pattern of asterisk-wrapped headers followed by numbered rows
-    // (*Post*, *Request Date*, *Target Launch Date*, ... then 1 / 10 Jun
-    // / 16 Jun / ...).
-    const looksLikeGmailTable = /\*(Post|Request Date|Target Launch|Cate)/i.test(plainText);
-    if (looksLikeGmailTable && html.length > 0) {
+    // Always preserve HTML column alignment for planning tables. Plain-text
+    // bodies can lose both merged cells and the first-draft column; requiring
+    // asterisk-wrapped headers previously let these tables slip through.
+    if (html.length > 0) {
       // Fall back to HTML + table conversion
       html.sort((a, b) => a.data.length - b.data.length);
       const htmlText = Buffer.from(html[0].data, 'base64').toString('utf8');
       const tables = htmlTablesToMarkdown(htmlText);
-      if (tables.length > 0) {
+      if (tables.some(table => planningDateRows(table.md).length > 0)) {
         let next = htmlText;
         for (let i = tables.length - 1; i >= 0; i--) {
           const t = tables[i];
@@ -481,7 +470,8 @@ export async function pollGmail(): Promise<PollResult> {
         }
 
         const threadPosts = await loadThreadPosts(admin, msg.threadId, subject, clientRow.id);
-        const ai = await parseEmail({ from, subject, body, existingPosts: threadPosts });
+        const receivedAt = msg.internalDate ? new Date(Number(msg.internalDate)).toISOString() : ingest.received_at;
+        const ai = await parseEmail({ from, subject, body, receivedAt, existingPosts: threadPosts });
         // Validate all matches before writing anything. Unknown IDs must never
         // fall back to inserting a new record.
         const matches = ai.posts.map(item => matchThreadPost(item, threadPosts));
@@ -538,7 +528,7 @@ export async function pollGmail(): Promise<PollResult> {
             },
             effectiveFrom
           );
-          const route = routeEmailPost(item);
+          const route = routeEmailPost(item, receivedCalendarDate(receivedAt));
           const hasDate = !!route.publishDate;
           const hasTitle = !!item.title;
 
@@ -609,11 +599,14 @@ export async function pollGmail(): Promise<PollResult> {
                 parse_warnings: itemWarnings,
                 target_launch_date: item.target_launch_date || null,
                 request_date: item.request_date || null,
+                first_draft_date: item.first_draft_date || null,
+                received_date: receivedCalendarDate(receivedAt),
+                publish_date_source: item.target_launch_date ? 'target_launch_date' : 'received_date',
                 missing: !hasDate && !hasTitle
                   ? 'date and title'
                   : !hasDate
                   ? 'publish date'
-                  : 'title',
+                  : !hasTitle ? 'title' : null,
                 routed_to: postStatus,
                 routed_reason: routedReason
               }
@@ -633,8 +626,7 @@ export async function pollGmail(): Promise<PollResult> {
         }
 
         // Tag the ingest
-        // Dated rows are placed on the calendar. Undated rows stay in staging
-        // until staff assign a concrete launch date.
+        // Launch dates and received-date fallbacks are both placed on the calendar.
         const status = lastError || createdPostIds.length === 0
           ? 'error'
           : stagingPostCount === 0 ? 'created' : 'rejected';

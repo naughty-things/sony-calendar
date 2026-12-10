@@ -8,21 +8,23 @@
 // ARRAY of posts so the ingest pipeline can create one staging post per
 // row. The single-post case is just an array of length 1.
 
+import { applyTableDates, planningDateRows } from './tableDates';
+import { receivedCalendarDate } from '../inbound/routing';
 import { getMinimax, MINIMAX_CHAT_MODEL } from './client';
 import { htmlTablesToMarkdown } from './htmlTable';
 import { normalizeCategories } from '@/lib/types';
 import { ParseResultSchema, type ParseResult } from './parseEmailSchema';
 export type { ParsedPost, ParseResult } from './parseEmailSchema';
 
-const SYSTEM = `You are an intake assistant for a SONY content calendar in Hong Kong.
+const systemPrompt = (receivedDate: string) => `You are an intake assistant for a SONY content calendar in Hong Kong.
 A team member has forwarded an email to you. Your job is to extract every
 post the email is describing. One email can describe one post or many posts
 (common: a planning table with one row per post, or a numbered list of briefs).
 
 For EACH post, extract:
-- publish_date (YYYY-MM-DD). Today is ${new Date().toISOString().slice(0, 10)}.
+- publish_date (YYYY-MM-DD). This email was received on ${receivedDate} in Hong Kong.
   Interpret relative dates ("next Friday", "Thursday", "26 Jun") relative to
-  today. If a post has no clear date, return null. Don't invent dates.
+  the received date. If a post has no clear date, return null. Don't invent dates.
 - platform: array of strings. Use codes: IG, FB, Other. A post can be
   cross-posted — e.g. "IG + FB" → ["IG","FB"]. If unknown, null.
 - category: ARRAY of strings (a post can span multiple SONY product lines,
@@ -86,7 +88,15 @@ CRITICAL — DATE EXTRACTION (this has bitten us before):
     If only "Request Date" is filled in, request_date is set and
     target_launch_date is null (and publish_date should also be null
     because the launch date is genuinely unknown).
-1b. The body you receive will have its tables converted to markdown
+1b. Extract first_draft_date ONLY from "Target 1st draft Date" / "First Draft Date".
+    Request Date, Target Launch Date, Target 1st draft Date are THREE distinct
+    columns. Never swap them. A request date can span multiple rows.
+    Example: Request Date=Dec 12 (rowspan=2); tennis launch=ASAP, draft=ASAP;
+    videography launch=21 Dec, draft=12 Dec. Videography publish_date and
+    target_launch_date are Dec 21; request_date and first_draft_date are Dec 12.
+    ASAP/TBC/empty launch means null, even if a draft or workshop date exists.
+    Do not use the campaign/event month to override the launch column month.
+1c. The body you receive will have its tables converted to markdown
     with rowspan/colspan properly expanded (Request Date cells that
     span N rows will appear N times in the rendered table). Trust the
     rendered column alignment — if Request Date shows the same value
@@ -134,7 +144,7 @@ Also extract:
 Return ONLY a JSON object matching this exact shape. No prose, no markdown
 fences:
 {
-  "posts": [ { "existing_post_id": "UUID from existing thread posts"|null, "is_new_post": true|false, "changed_fields": ["notes"], "publish_date": "YYYY-MM-DD"|null, "target_launch_date": "YYYY-MM-DD"|null, "request_date": "YYYY-MM-DD"|null, "platform": ["IG"]|null, "category": ["PA","INZONE"]|null, "title": "...", "notes": "...", "designer": null, "copy_writer": null, "internal_pic": null, "client_pic": null, "mentioned_internal": [], "mentioned_client": [], "confidence": 0.0-1.0, "parse_warnings": ["..."] } ],
+  "posts": [ { "source_table_index": 0|null, "source_row_index": 0|null, "first_draft_date": "YYYY-MM-DD"|null, "existing_post_id": "UUID from existing thread posts"|null, "is_new_post": true|false, "changed_fields": ["notes"], "publish_date": "YYYY-MM-DD"|null, "target_launch_date": "YYYY-MM-DD"|null, "request_date": "YYYY-MM-DD"|null, "platform": ["IG"]|null, "category": ["PA","INZONE"]|null, "title": "...", "notes": "...", "designer": null, "copy_writer": null, "internal_pic": null, "client_pic": null, "mentioned_internal": [], "mentioned_client": [], "confidence": 0.0-1.0, "parse_warnings": ["..."] } ],
   "email_summary": "..."|null,
   "detected_table": true|false
 }
@@ -332,9 +342,11 @@ export async function parseEmail(input: {
   from: string;
   subject: string;
   body: string;
+  receivedAt?: string;
   existingPosts?: Array<{ id: string; title: string; publish_date: string | null; notes?: string | null; status: string }>;
 }): Promise<ParseResult> {
   const minimax = getMinimax();
+  const receivedDate = receivedCalendarDate(input.receivedAt || new Date().toISOString());
 
   // Pre-process: detect if the body has a planning table. We do this in
   // two layers:
@@ -365,6 +377,7 @@ export async function parseEmail(input: {
       body = next;
     }
   }
+  const dateRows = planningDateRows(body);
   const table = detectTable(body);
   if (table) {
     const headersHint = table.headers.join(' | ');
@@ -386,11 +399,14 @@ export async function parseEmail(input: {
   const msg = await minimax.messages.create({
     model: MINIMAX_CHAT_MODEL,
     max_tokens: 6144, // increased from 4096: parse_warnings can be verbose on table emails
-    system: SYSTEM,
+    system: systemPrompt(receivedDate),
     messages: [
       {
         role: 'user',
-        content: `EXISTING THREAD POSTS (match IDs; do not duplicate):\n${JSON.stringify(existingContext)}\n\nFrom: ${input.from}\nSubject: ${input.subject}\n\n${body.slice(0, 14000)}`
+        content: `SOURCE TABLE ROWS (zero-based table_index and row_index; copy these into source_table_index and source_row_index for each table-derived post; null for prose-only updates):
+${JSON.stringify(dateRows)}
+
+EXISTING THREAD POSTS (match IDs; do not duplicate):\n${JSON.stringify(existingContext)}\n\nFrom: ${input.from}\nSubject: ${input.subject}\n\n${body.slice(0, 14000)}`
       }
     ]
   });
@@ -426,8 +442,8 @@ export async function parseEmail(input: {
     if (!Array.isArray(post.parse_warnings)) post.parse_warnings = [];
     if (typeof post.target_launch_date === 'undefined') {
       // If the model didn't separate target_launch_date from publish_date,
-      // backfill it from publish_date (the legacy assumption).
-      post.target_launch_date = post.publish_date || null;
+      // Leave it unknown; a draft date in publish_date must not become launch evidence.
+      post.target_launch_date = null;
     }
     if (typeof post.request_date === 'undefined') {
       post.request_date = null;
@@ -450,5 +466,5 @@ export async function parseEmail(input: {
   const parsed = ParseResultSchema.parse(obj);
 
   // Post-parse date sanity check (the SA01 Jun/Jul confusion guard).
-  return normalizeParsedCategories(reviewDates(parsed, input.body));
+  return normalizeParsedCategories(reviewDates(applyTableDates(parsed, dateRows, receivedDate), input.body));
 }

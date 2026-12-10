@@ -101,7 +101,7 @@ test('email posts with concrete launch dates go to the calendar', () => {
     'in_progress'
   );
   assert.equal(
-    routeEmailPost({ title: 'Undated task', publish_date: null, target_launch_date: null }).status,
-    'staging'
+    routeEmailPost({ title: 'Undated task', publish_date: null, target_launch_date: null }, '2026-12-10').publishDate,
+    '2026-12-10'
   );
 });

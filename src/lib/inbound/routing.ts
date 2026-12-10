@@ -12,23 +12,24 @@ type EmailPostRoutingInput = {
   parse_warnings?: string[] | null;
 };
 
+export function receivedCalendarDate(receivedAt: string): string {
+  const date = new Date(receivedAt);
+  if (Number.isNaN(date.getTime())) throw new Error('Invalid email received timestamp');
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Hong_Kong', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+}
+
 /**
  * Put dated email tasks on the calendar while keeping ambiguous, incomplete
- * work in a reviewable status. Only a missing concrete launch date stays in
- * the undated staging queue.
+ * work in a reviewable status. Missing target launch dates use the email received date in Hong Kong.
  */
-export function routeEmailPost(item: EmailPostRoutingInput): EmailPostRoute {
-  const publishDate = item.publish_date || item.target_launch_date || null;
+export function routeEmailPost(item: EmailPostRoutingInput, receivedDate = receivedCalendarDate(new Date().toISOString())): EmailPostRoute {
+  const publishDate = item.target_launch_date || receivedDate;
   const hasTitle = !!item.title?.trim();
   const confidence = typeof item.confidence === 'number' ? item.confidence : 0.5;
   const warnings = Array.isArray(item.parse_warnings) ? item.parse_warnings : [];
 
-  if (!publishDate) {
-    return {
-      publishDate: null,
-      status: 'staging',
-      reason: 'no concrete target launch date; staff must assign a date'
-    };
+  if (!item.target_launch_date) {
+    return { publishDate, status: 'in_progress', reason: 'no concrete target launch date; defaulted to email received date (Hong Kong)' };
   }
 
   if (hasTitle && confidence >= 0.7 && warnings.length === 0) {

@@ -41,6 +41,6 @@ test('privileged routes require server authorization and no query-string secret'
 test('email ingestion gates senders and uses bounded calendar routing', async () => {
   const gmail = await read('src/lib/inbound/gmail.ts');
   assert.match(gmail, /isTrustedEnvelopeSender\(from\)/);
-  assert.match(gmail, /routeEmailPost\(item\)/);
+  assert.match(gmail, /routeEmailPost\(item, receivedCalendarDate\(receivedAt\)\)/);
   assert.match(gmail, /publish_date: route\.publishDate/);
 });
