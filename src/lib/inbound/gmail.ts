@@ -600,8 +600,10 @@ export async function pollGmail(): Promise<PollResult> {
                 target_launch_date: item.target_launch_date || null,
                 request_date: item.request_date || null,
                 first_draft_date: item.first_draft_date || null,
+                target_launch_date_raw: item.target_launch_date_raw,
+                launch_date_unresolved: item.launch_date_unresolved,
                 received_date: receivedCalendarDate(receivedAt),
-                publish_date_source: item.target_launch_date ? 'target_launch_date' : 'received_date',
+                publish_date_source: item.launch_date_unresolved ? null : item.target_launch_date ? 'target_launch_date' : 'received_date',
                 missing: !hasDate && !hasTitle
                   ? 'date and title'
                   : !hasDate
@@ -633,7 +635,7 @@ export async function pollGmail(): Promise<PollResult> {
         const errMsg = lastError || (createdPostIds.length === 0
           ? (lastError || `Parsed ${ai.posts.length} post(s) but none inserted`)
           : stagingPostCount > 0
-          ? `Parsed ${ai.posts.length} post(s); ${stagingPostCount} missing a concrete launch date (in staging)`
+          ? `Parsed ${ai.posts.length} post(s); ${stagingPostCount} launch date(s) need verification (in staging)`
           : null);
 
         await admin

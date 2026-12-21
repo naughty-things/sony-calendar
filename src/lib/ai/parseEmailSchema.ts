@@ -6,6 +6,8 @@ export const PostSchema = z.object({
   changed_fields: z.array(z.enum(['publish_date', 'target_launch_date', 'request_date', 'notes'])).default([]),
   source_table_index: z.number().int().nonnegative().nullable().default(null),
   source_row_index: z.number().int().nonnegative().nullable().default(null),
+  target_launch_date_raw: z.string().nullable().default(null),
+  launch_date_unresolved: z.boolean().default(false),
   first_draft_date: z.string().nullable().default(null),
   publish_date: z.string().nullable(),          // YYYY-MM-DD
   // The "Target Launch Date" column from the planning table, if present.

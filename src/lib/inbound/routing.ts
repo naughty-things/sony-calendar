@@ -5,6 +5,7 @@ export type EmailPostRoute = {
 };
 
 type EmailPostRoutingInput = {
+  launch_date_unresolved?: boolean;
   publish_date?: string | null;
   target_launch_date?: string | null;
   title?: string | null;
@@ -23,6 +24,9 @@ export function receivedCalendarDate(receivedAt: string): string {
  * work in a reviewable status. Missing target launch dates use the email received date in Hong Kong.
  */
 export function routeEmailPost(item: EmailPostRoutingInput, receivedDate = receivedCalendarDate(new Date().toISOString())): EmailPostRoute {
+  if (item.launch_date_unresolved) {
+    return { publishDate: null, status: 'staging', reason: 'provided launch date needs verification; received-date fallback blocked' };
+  }
   const publishDate = item.target_launch_date || receivedDate;
   const hasTitle = !!item.title?.trim();
   const confidence = typeof item.confidence === 'number' ? item.confidence : 0.5;

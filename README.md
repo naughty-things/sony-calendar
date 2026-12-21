@@ -68,7 +68,7 @@ agent creates draft posts for human review.
 | 8 | Sam | Schedules / posts |
 
 **Nothing auto-publishes.** Clearly dated email tasks go to `client_review` or
-`in_progress` on the calendar. Tasks without a concrete target launch date use the email received date and remain `in_progress` for review. First-draft deadlines are stored separately in email metadata and never used as launch dates.
+`in_progress` on the calendar. Tasks without a concrete target launch date use the email received date and remain `in_progress` for review. A supplied launch date that cannot be parsed stays in staging for verification; it never defaults to the received date. First-draft deadlines are stored separately in email metadata and never used as launch dates.
 Viewers can follow every task status, but internal notes, email contents, and
 draft copy remain private.
 

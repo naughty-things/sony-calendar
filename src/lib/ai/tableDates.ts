@@ -43,7 +43,7 @@ export function columnDate(value: string, receivedDate: string): string | null {
   let month: number;
   let day: number;
   const iso = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const named = clean.match(/^(?:(\d{1,2})\s+([A-Za-z]+)|([A-Za-z]+)\s+(\d{1,2}))(?:,?\s+(\d{4}))?$/);
+  const named = clean.match(/^(?:(\d{1,2})[\s\p{Dash_Punctuation}]+([A-Za-z]+)|([A-Za-z]+)[\s\p{Dash_Punctuation}]+(\d{1,2}))(?:[\s,\p{Dash_Punctuation}]+(\d{4}))?$/u);
   const chinese = clean.match(/^(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日?$/);
   if (iso) { year = +iso[1]; month = +iso[2]; day = +iso[3]; }
   else if (named) {
@@ -62,17 +62,27 @@ export function columnDate(value: string, receivedDate: string): string | null {
   return date.toISOString().slice(0, 10);
 }
 
+// These cells explicitly provide no launch date. Any other non-empty value
+// must be parsed or reviewed, never silently replaced with the received day.
+export function isMissingLaunchDate(value: string): boolean {
+  return /^(?:|asap|as soon as possible|tbc|tbd|tba|n\/?a|to be confirmed|to be advised|[-–—])$/i.test(value.trim());
+}
+
 export function applyTableDates(parsed: ParseResult, rows: PlanningDateRow[], receivedDate: string): ParseResult {
   if (!rows.length) return parsed;
   return { ...parsed, posts: parsed.posts.map(post => {
     const row = rows.find(r => r.table_index === post.source_table_index && r.row_index === post.source_row_index);
     // A prose-only reply can change a launch date; it must not inherit an old quoted table.
     if (!row && post.existing_post_id) return post;
-    if (!row) return { ...post, publish_date: null, target_launch_date: null,
-      parse_warnings: [...post.parse_warnings, 'Could not verify launch column against a source table row; using received date.'] };
+    if (!row) return { ...post, publish_date: null, target_launch_date: null, launch_date_unresolved: true,
+      parse_warnings: [...post.parse_warnings, 'Could not verify launch column against a source table row; launch date needs review.'] };
     const launch = columnDate(row.launch, receivedDate);
+    const unresolved = !launch && !isMissingLaunchDate(row.launch);
     return { ...post, publish_date: launch, target_launch_date: launch,
+      target_launch_date_raw: row.launch, launch_date_unresolved: unresolved,
       request_date: columnDate(row.request, receivedDate), first_draft_date: columnDate(row.draft, receivedDate),
-      parse_warnings: launch ? post.parse_warnings : [...post.parse_warnings, 'No concrete target launch date in source column; using received date.'] };
+      parse_warnings: launch ? post.parse_warnings : [...post.parse_warnings, unresolved
+        ? `Target launch date ${JSON.stringify(row.launch)} could not be parsed; needs review, received-date fallback blocked.`
+        : 'No concrete target launch date in source column; using received date.'] };
   }) };
 }

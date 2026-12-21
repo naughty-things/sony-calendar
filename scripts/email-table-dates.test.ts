@@ -34,7 +34,8 @@ test('source columns override AI-swapped launch, request and first-draft dates',
 test('missing row evidence cannot promote a draft date into a launch date', () => {
   const result = applyTableDates(ParseResultSchema.parse({ posts: [{ ...post(1), source_row_index: 99 }], email_summary: null }), rows, '2026-12-10');
   assert.equal(result.posts[0].target_launch_date, null);
-  assert.equal(routeEmailPost(result.posts[0], '2026-12-10').publishDate, '2026-12-10');
+  assert.equal(routeEmailPost(result.posts[0], '2026-12-10').publishDate, null);
+  assert.equal(routeEmailPost(result.posts[0], '2026-12-10').status, 'staging');
 });
 
 test('unknown launches use original received day in Hong Kong, including midnight and delayed ingestion', () => {
@@ -57,4 +58,50 @@ test('column dates reject vague and invalid values without borrowing event dates
   for (const value of ['ASAP', 'TBC', '', '31 Feb', '12/1']) assert.equal(columnDate(value, '2026-12-10'), null);
   assert.equal(columnDate('21 Dec', '2026-12-10'), '2026-12-21');
   assert.equal(columnDate('4 Jan', '2026-12-10'), '2027-01-04');
+});
+
+test('Lucky Bag table uses hyphenated launch date rather than received date or campaign start', () => {
+  const luckyBag = `<table><tr><td>Post</td><td>Request Date</td><td>Target Launch Date</td><td>Content Focus</td><td>Promotion/ Message</td></tr>
+<tr><td>3</td><td>21-Dec</td><td>31-Dec</td><td>Lucky bag promotion</td><td>1 – 10 Jan 2027 (Go-live: 1 Jan at 00:00)</td></tr></table>`;
+  const source = planningDateRows(htmlTableToMarkdown(luckyBag));
+  const result = applyTableDates(ParseResultSchema.parse({ posts: [post(0)], email_summary: null }), source, '2026-12-21');
+  const parsed = result.posts[0];
+  assert.equal(parsed.target_launch_date, '2026-12-31');
+  assert.equal(parsed.publish_date, '2026-12-31');
+  assert.equal(parsed.request_date, '2026-12-21');
+  assert.equal(parsed.target_launch_date_raw, '31-Dec');
+  assert.equal(parsed.launch_date_unresolved, false);
+  assert.equal(routeEmailPost(parsed, '2026-12-21').publishDate, '2026-12-31');
+});
+
+test('named dates accept hyphens, explicit years, and normal whitespace', () => {
+  for (const value of ['31-Dec', '31-Dec-2026', '31-December-2026', 'Dec-31-2026', '31 – Dec', '31 Dec', '31-Dec (Thu)']) {
+    assert.equal(columnDate(value, '2026-12-21'), '2026-12-31', value);
+  }
+  assert.equal(columnDate('4-Jan', '2026-12-21'), '2027-01-04');
+  assert.equal(columnDate('4-Jan-2026', '2026-12-21'), '2026-01-04');
+  assert.equal(columnDate('2026-12-31', '2026-12-21'), '2026-12-31');
+});
+
+test('supplied but unparseable launch dates stay in staging, never on received day', () => {
+  for (const value of ['31/12', '31-Feb', '31-Dec or 1-Jan', 'next Thursday']) {
+    const source = [{ ...rows[0], launch: value }];
+    const result = applyTableDates(ParseResultSchema.parse({ posts: [post(0)], email_summary: null }), source, '2026-12-21');
+    const parsed = result.posts[0];
+    assert.equal(parsed.target_launch_date_raw, value);
+    assert.equal(parsed.launch_date_unresolved, true);
+    const route = routeEmailPost(parsed, '2026-12-21');
+    assert.equal(route.publishDate, null, value);
+    assert.equal(route.status, 'staging');
+    assert.match(route.reason, /fallback blocked/);
+  }
+});
+
+test('genuinely missing or unspecified launch dates still use received-date policy', () => {
+  for (const value of ['', 'ASAP', 'TBC', 'TBD', 'TBA', 'N/A', '—']) {
+    const source = [{ ...rows[0], launch: value }];
+    const result = applyTableDates(ParseResultSchema.parse({ posts: [post(0)], email_summary: null }), source, '2026-12-21');
+    assert.equal(result.posts[0].launch_date_unresolved, false, value);
+    assert.equal(routeEmailPost(result.posts[0], '2026-12-21').publishDate, '2026-12-21', value);
+  }
 });
