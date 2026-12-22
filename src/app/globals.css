@@ -9,6 +9,10 @@
    - Real dark mode (.dark class on <html>)
    ───────────────────────────────────────── */
 :root {
+  --font-display: 'Fraunces Variable';
+  --font-sans: 'Inter Tight Variable';
+  --font-mono: 'JetBrains Mono Variable';
+
   /* Surfaces (light) */
   --bg-page:      #F6F7F9;
   --bg-surface:   #FFFFFF;
