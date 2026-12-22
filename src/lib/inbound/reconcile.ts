@@ -51,3 +51,18 @@ export function buildThreadUpdate(existing: ThreadPost, item: ParsedPost, gmailI
   patch.source_meta = { ...meta, latest_gmail_id: gmailId, applied_email_ids: [...applied, gmailId] };
   return patch;
 }
+
+/** A retry uses the original parse order. Ambiguous legacy rows need manual review. */
+export function indexCompletedEmailRows<T extends { source_meta?: { row_index?: unknown } | null }>(
+  rows: T[], rowCount: number
+): Map<number, T> {
+  const completed = new Map<number, T>();
+  for (const row of rows) {
+    const index = row.source_meta?.row_index;
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= rowCount || completed.has(index)) {
+      throw new Error('Could not safely identify posts already created by this email. Review the source email manually.');
+    }
+    completed.set(index, row);
+  }
+  return completed;
+}

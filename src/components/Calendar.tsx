@@ -25,13 +25,16 @@ function adminDisplayName(email?: string | null): string {
   return match ? match.displayName : email;
 }
 
+import { FailedEmailList, type FailedEmail } from './FailedEmailList';
+import { calendarDay, hongKongDateKey } from '@/lib/calendarDate';
+
 type View = 'month' | 'week';
 type StatusFilter = PostStatus | 'all';
 type CategoryFilter = Set<string>;
 
 export function Calendar() {
   const [view, setView] = useState<View>('month');
-  const [cursor, setCursor] = useState<Date>(new Date());
+  const [cursor, setCursor] = useState<Date>(() => calendarDay(hongKongDateKey()));
   const [posts, setPosts] = useState<PostWithPeople[]>([]);
   const [people, setPeople] = useState<Person[]>([]);
   const [recentNames, setRecentNames] = useState<{ designer: string[]; copy_writer: string[]; internal_pic: string[]; client_pic: string[] }>({ designer: [], copy_writer: [], internal_pic: [], client_pic: [] });
@@ -42,6 +45,8 @@ export function Calendar() {
   const [quotaMonthFilter, setQuotaMonthFilter] = useState('');
   const [search, setSearch] = useState('');
   const [showReviewInbox, setShowReviewInbox] = useState(false);
+  const [failedEmails, setFailedEmails] = useState<FailedEmail[]>([]);
+  const [failedLoadError, setFailedLoadError] = useState(false);
   const [lastIngestAt, setLastIngestAt] = useState<string | null>(null);
   const [arrivedIds, setArrivedIds] = useState<Set<string>>(new Set());
   const [searchOpen, setSearchOpen] = useState(false);
@@ -134,18 +139,43 @@ export function Calendar() {
 
   useEffect(() => { load(); }, [load]);
 
-  /* ─── drag-to-reschedule ─── */
-  const handleMovePost = useCallback(async (postId: string, newDate: string) => {
-    if (!isAdmin) return;
-    setPosts(prev => prev.map(p => p.id === postId ? { ...p, publish_date: newDate } : p));
-    const { error } = await supabase
-      .from('posts')
-      .update({ publish_date: newDate })
-      .eq('id', postId);
-    if (error) {
-      await load(true);
+  const [moveNotice, setMoveNotice] = useState<{
+    message: string;
+    undo?: { post: PostWithPeople; date: string };
+  } | null>(null);
+  const moveLock = useRef(false);
+
+  async function reschedule(post: PostWithPeople, date: string, undo = false) {
+    if (!isAdmin || moveLock.current || !post.publish_date || post.publish_date === date) return;
+    moveLock.current = true;
+    setMoveNotice(null);
+    try {
+      const { data, error } = await supabase.from('posts')
+        .update({ publish_date: date }).eq('id', post.id)
+        .eq('updated_at', post.updated_at).select('*').maybeSingle();
+      if (error) throw error;
+      if (!data) {
+        setMoveNotice({ message: 'This post changed. The calendar has been refreshed.' });
+        await load(true);
+        return;
+      }
+      const saved = data as PostWithPeople;
+      setPosts(prev => prev.map(p => p.id === saved.id ? saved : p));
+      setMoveNotice({
+        message: undo ? 'Reschedule undone.' : `Moved to ${format(calendarDay(date), 'MMM d')}.`,
+        undo: undo ? undefined : { post: saved, date: post.publish_date }
+      });
+    } catch {
+      setMoveNotice({ message: 'Could not update the publish date. Please try again.' });
+    } finally {
+      moveLock.current = false;
     }
-  }, [supabase, load, isAdmin]);
+  }
+
+  function handleMovePost(postId: string, newDate: string) {
+    const post = posts.find(p => p.id === postId);
+    if (post) return reschedule(post, newDate);
+  }
 
   const handleCloseStaging = useCallback(async (post: PostWithPeople, closed: boolean) => {
     if (!isAdmin || post.status !== 'staging' || post.publish_date) {
@@ -191,6 +221,27 @@ export function Calendar() {
     return () => { cancelled = true; clearInterval(t); };
   }, [supabase, isAdmin]);
 
+  const loadFailedEmails = useCallback(async () => {
+    if (!isAdmin) return;
+    const { data, error } = await supabase.from('email_ingests')
+      .select('id,from_email,subject,error,received_at,gmail_id:raw_payload->>gmail_id')
+      .eq('status', 'error').order('received_at', { ascending: false }).limit(100);
+    setFailedLoadError(!!error);
+    if (!error) setFailedEmails((data ?? []) as FailedEmail[]);
+  }, [isAdmin, supabase]);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      setFailedEmails([]);
+      setFailedLoadError(false);
+      setShowReviewInbox(false);
+      return;
+    }
+    void loadFailedEmails();
+    const timer = setInterval(loadFailedEmails, 30_000);
+    return () => clearInterval(timer);
+  }, [isAdmin, loadFailedEmails, showReviewInbox]);
+
   /* ─── bounded refresh ─── */
   useEffect(() => {
     const timer = setInterval(() => load(true), isAdmin ? 30_000 : 60_000);
@@ -200,12 +251,13 @@ export function Calendar() {
   /* ─── keyboard shortcuts ─── */
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || editing || creating) return;
       if (e.target instanceof HTMLElement) {
         const tag = e.target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target.isContentEditable) return;
       }
       if (e.key === 'n') { e.preventDefault(); openCreate(); }
-      else if (e.key === 't') { e.preventDefault(); setCursor(new Date()); }
+      else if (e.key === 't') { e.preventDefault(); setCursor(calendarDay(hongKongDateKey())); }
       else if (e.key === 'ArrowLeft')  { e.preventDefault(); setCursor(view === 'month' ? subMonths(cursor, 1) : addDays(cursor, -7)); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); setCursor(view === 'month' ? addMonths(cursor, 1) : addDays(cursor, 7)); }
       else if (e.key === 'Escape') { setEditing(null); setCreating(null); setShowReviewInbox(false); }
@@ -214,7 +266,7 @@ export function Calendar() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cursor, view, openCreate]);
+  }, [cursor, view, openCreate, editing, creating]);
 
   /* ─── derived ─── */
   const monthDays = useMemo(() => {
@@ -308,7 +360,7 @@ export function Calendar() {
 
   const postsOn = useCallback((date: Date) => {
     return datedPosts
-      .filter(p => p.publish_date && isSameDay(new Date(p.publish_date), date))
+      .filter(p => p.publish_date && p.publish_date === format(date, 'yyyy-MM-dd'))
       .sort(comparePostsByPublishTime);
   }, [datedPosts]);
 
@@ -403,7 +455,7 @@ export function Calendar() {
               {isAdmin && (
                 <button
                   onClick={openInbox}
-                  className={`relative flex items-center gap-1.5 text-[13px] px-2.5 py-1.5 bg-surface border border-edge rounded-md hover:border-edge-strong hover:shadow-soft transition ${(reviewQueue.length + stagingQueue.length) > 0 ? 'text-ink' : 'text-text-mute'}`}>
+                  className={`relative flex items-center gap-1.5 text-[13px] px-2.5 py-1.5 bg-surface border border-edge rounded-md hover:border-edge-strong hover:shadow-soft transition ${(reviewQueue.length + stagingQueue.length + failedEmails.length) > 0 ? 'text-ink' : 'text-text-mute'}`}>
                   <Mail size={13} />
                   <span className="hidden sm:inline">Inbox</span>
                   {reviewQueue.length > 0 && (
@@ -414,6 +466,11 @@ export function Calendar() {
                   {stagingQueue.length > 0 && (
                     <span className="ml-0.5 text-[10px] font-semibold bg-plum text-white rounded-full px-1.5 py-0 leading-[1.5] min-w-[18px] text-center">
                       {stagingQueue.length}
+                    </span>
+                  )}
+                  {failedEmails.length > 0 && (
+                    <span className="ml-0.5 text-[10px] font-semibold bg-red-700 text-white rounded-full px-1.5" aria-label={`${failedEmails.length} failed emails`}>
+                      {failedEmails.length}
                     </span>
                   )}
                 </button>
@@ -529,7 +586,7 @@ export function Calendar() {
                 aria-label="Next">
                 <ChevronRight size={18} />
               </button>
-              <button onClick={() => setCursor(new Date())}
+              <button onClick={() => setCursor(calendarDay(hongKongDateKey()))}
                 className="ml-1 mb-1.5 px-2.5 py-1 text-[11px] uppercase tracking-[0.1em] font-semibold text-text-mute hover:text-ink bg-surface-muted hover:bg-surface-sunken rounded-md transition shrink-0">
                 Today
               </button>
@@ -705,11 +762,25 @@ export function Calendar() {
         )}
       </main>
 
+      {moveNotice && isAdmin && (
+        <div role="status" className="fixed bottom-4 right-4 z-30 flex items-center gap-3 rounded-md border border-edge bg-surface px-4 py-3 text-sm shadow-pop">
+          <span>{moveNotice.message}</span>
+          {moveNotice.undo && <button type="button" className="font-semibold underline" onClick={() => {
+            const action = moveNotice.undo;
+            if (action) void reschedule(action.post, action.date, true);
+          }}>Undo</button>}
+          <button type="button" aria-label="Dismiss" onClick={() => setMoveNotice(null)}><X size={15} /></button>
+        </div>
+      )}
+
       {/* ─── Review inbox ─── */}
-      {showReviewInbox && (
+      {isAdmin && showReviewInbox && (
         <ReviewInbox
           reviewItems={reviewQueue}
           stagingItems={stagingQueue}
+          failedItems={failedEmails}
+          failedLoadError={failedLoadError}
+          onRefreshFailed={async () => { await Promise.all([loadFailedEmails(), load(false)]); }}
           people={people}
           onCloseStaging={handleCloseStaging}
           onClose={() => setShowReviewInbox(false)}
@@ -719,6 +790,7 @@ export function Calendar() {
       {/* ─── Modal ─── */}
       {(editing || creating) && (
         <PostModal
+          key={editing?.id ?? 'new'}
           post={editing}
           initialDate={creating?.date}
           recentNames={recentNames}
@@ -874,7 +946,7 @@ function MonthGrid({
   holidays: Record<string, Holiday>;
   isAdmin?: boolean;
 }) {
-  const today = new Date();
+  const today = calendarDay(hongKongDateKey());
   return (
     <div className="bg-surface border border-edge rounded-lg overflow-hidden shadow-soft">
       <div className="grid grid-cols-7 bg-surface-sunken border-b border-edge">
@@ -1065,7 +1137,7 @@ function MobileAgenda({
   arrivedIds: Set<string>;
   holidays: Record<string, Holiday>;
 }) {
-  const today = new Date();
+  const today = calendarDay(hongKongDateKey());
   const visible = days;
   const hasAnyPost = visible.some(d => postsOn(d).length > 0);
   return (
@@ -1193,16 +1265,19 @@ function MobileDayRow({
    Review inbox (slide-over) with Review + Staging tabs
    ───────────────────────────────────────── */
 function ReviewInbox({
-  reviewItems, stagingItems, people, onClose, onOpen, onCloseStaging
+  reviewItems, stagingItems, failedItems, failedLoadError, onRefreshFailed, people, onClose, onOpen, onCloseStaging
 }: {
   reviewItems: PostWithPeople[];
   stagingItems: PostWithPeople[];
+  failedItems: FailedEmail[];
+  failedLoadError: boolean;
+  onRefreshFailed: () => Promise<void>;
   people: Person[];
   onClose: () => void;
   onOpen: (p: PostWithPeople) => void;
   onCloseStaging: (p: PostWithPeople, closed: boolean) => Promise<PostWithPeople>;
 }) {
-  const [tab, setTab] = useState<'review' | 'staging'>(reviewItems.length > 0 ? 'review' : 'staging');
+  const [tab, setTab] = useState<'review' | 'staging' | 'failed'>(failedItems.length ? 'failed' : reviewItems.length ? 'review' : 'staging');
   const [closingId, setClosingId] = useState<string | null>(null);
   const [lastClosed, setLastClosed] = useState<PostWithPeople | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
@@ -1232,7 +1307,7 @@ function ReviewInbox({
             <div>
               <div className="text-[10px] uppercase tracking-[0.16em] text-text-mute font-mono">Inbox</div>
               <h2 className="font-display text-[26px] tracking-tight font-medium mt-0.5 text-ink">
-                {tab === 'review' ? 'Awaiting review' : 'Needs launch date'}
+                {tab === 'failed' ? 'Failed emails' : tab === 'review' ? 'Awaiting review' : 'Needs launch date'}
               </h2>
             </div>
             <button onClick={onClose} className="text-text-mute hover:text-ink hover:bg-surface-muted w-8 h-8 rounded-md flex items-center justify-center text-xl leading-none transition">
@@ -1260,6 +1335,9 @@ function ReviewInbox({
                 </span>
               )}
             </TabBtn>
+            <TabBtn active={tab === 'failed'} onClick={() => setTab('failed')}>
+              Failed{failedItems.length > 0 ? ` (${failedItems.length})` : ''}
+            </TabBtn>
           </div>
         </div>
 
@@ -1271,7 +1349,8 @@ function ReviewInbox({
           </div>
         )}
         <div className="flex-1 overflow-y-auto">
-          {items.length === 0 && (
+          {tab === 'failed' && <FailedEmailList items={failedItems} loadError={failedLoadError} onRefresh={onRefreshFailed} />}
+          {tab !== 'failed' && items.length === 0 && (
             <div className="px-6 py-16 text-center">
               {tab === 'review' ? (
                 <>
@@ -1287,7 +1366,7 @@ function ReviewInbox({
             </div>
           )}
           <ul>
-            {items.map(p => {
+            {tab !== 'failed' && items.map(p => {
               const peopleLine = [p.designer, p.copy_writer, p.internal_pic, p.client_pic].filter(Boolean).join(' · ');
               const isStaging = p.status === 'staging';
               const canClose = isStaging && !p.publish_date;
@@ -1311,7 +1390,7 @@ function ReviewInbox({
                       )}
                       {p.publish_date ? (
                         <span className="font-mono text-[10px] text-text-faint ml-auto shrink-0">
-                          {format(new Date(p.publish_date), 'MMM d')}
+                          {format(calendarDay(p.publish_date), 'MMM d')}
                         </span>
                       ) : (
                         <span className="font-mono text-[10px] text-plum ml-auto shrink-0 uppercase tracking-wide">

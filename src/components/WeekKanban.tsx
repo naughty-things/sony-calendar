@@ -1,7 +1,8 @@
 'use client';
 
 import { useState } from 'react';
-import { isSameDay, format, isToday } from 'date-fns';
+import { format } from 'date-fns';
+import { hongKongDateKey } from '@/lib/calendarDate';
 import { PostWithPeople, STATUS_COLOR, comparePostsByPublishTime, formatPublishTime, normalizePlatforms } from '@/lib/types';
 import { Holiday } from '@/lib/holidays';
 import { PlatformChip } from './ui/PlatformChip';
@@ -49,9 +50,9 @@ function WeekColumn({
   isMobile?: boolean;
 }) {
   const items = posts
-    .filter(p => p.publish_date && isSameDay(new Date(p.publish_date), d))
+    .filter(p => p.publish_date && p.publish_date === format(d, 'yyyy-MM-dd'))
     .sort(comparePostsByPublishTime);
-  const isCurrent = isToday(d);
+  const isCurrent = format(d, 'yyyy-MM-dd') === hongKongDateKey();
   const isSunday = d.getDay() === 0;
   const dayClassRed = holiday || isSunday;
   const [dragOver, setDragOver] = useState(false);

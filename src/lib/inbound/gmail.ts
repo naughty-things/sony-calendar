@@ -9,6 +9,7 @@
 import { google, gmail_v1 } from 'googleapis';
 import { JWT } from 'google-auth-library';
 import { createAdminClient } from '@/lib/supabase/server';
+import { ParseResultSchema } from '@/lib/ai/parseEmailSchema';
 import { parseEmail } from '@/lib/ai/parseEmail';
 import { htmlTablesToMarkdown } from '@/lib/ai/htmlTable';
 import { planningDateRows } from '@/lib/ai/tableDates';
@@ -17,7 +18,7 @@ import { inferEffectiveFrom, normalizeMentionedPeople } from '@/lib/emailPartici
 import { isTrustedEnvelopeSender } from '@/lib/inbound/senderPolicy';
 import { receivedCalendarDate, routeEmailPost } from '@/lib/inbound/routing';
 import { resolveInternalPic } from '@/lib/assignmentOptions';
-import { buildThreadUpdate, matchThreadPost, normalizeThreadSubject, type ThreadPost } from './reconcile';
+import { buildThreadUpdate, matchThreadPost, normalizeThreadSubject, indexCompletedEmailRows, type ThreadPost } from './reconcile';
 
 const APP_STATE_KEY = 'gmail_last_history_id';
 const LEGACY_APP_STATE_KEYS = ['gmail_…_history_id', 'gmail_…y_id'] as const;
@@ -166,7 +167,7 @@ async function getMessage(gmail: gmail_v1.Gmail, id: string) {
     userId: 'me',
     id,
     format: 'full'
-  });
+  }, { timeout: 15_000, retry: false });
   return res.data;
 }
 
@@ -300,6 +301,300 @@ function stripHtml(html: string): string {
     .trim();
 }
 
+type LoggedEmail = {
+  id: string;
+  received_at: string;
+  raw_payload: Record<string, any>;
+  parsed: any;
+};
+
+async function recordIngestFailure(admin: ReturnType<typeof createAdminClient>, id: string, cause: unknown) {
+  const { error } = await admin.from('email_ingests').update({
+    status: 'error',
+    error: cause instanceof Error ? cause.message.slice(0, 500) : 'Email processing failed.'
+  }).eq('id', id);
+  if (error) throw new Error('Could not record the email processing failure');
+}
+
+async function processLoggedEmail(
+  admin: ReturnType<typeof createAdminClient>, ingest: LoggedEmail,
+  msg: gmail_v1.Schema$Message, result: PollResult
+) {
+  const id: string = ingest.raw_payload.gmail_id;
+  const from = header(msg.payload?.headers, 'From');
+  if (!isTrustedEnvelopeSender(from)) throw new Error('The sender is no longer allowed for email intake');
+  const subject = header(msg.payload?.headers, 'Subject');
+  const body = bodyFromPayload(msg.payload);
+  const effectiveFrom = inferEffectiveFrom(from, body);
+  // 3. resolve client (v1: only SONY)
+  const { data: clientRow } = await admin
+    .from('clients')
+    .select('id')
+    .eq('slug', 'sony')
+    .single();
+  if (!clientRow) throw new Error('SONY client not found');
+
+  const threadPosts = (await loadThreadPosts(admin, msg.threadId, subject, clientRow.id))
+    .filter(post => post.source_meta?.gmail_id !== id);
+  const receivedAt = msg.internalDate ? new Date(Number(msg.internalDate)).toISOString() : ingest.received_at;
+  const { data: existingRows, error: lookupError } = await admin.from('posts')
+    .select('id,status,source_meta').eq('client_id', clientRow.id)
+    .eq('source', 'email').eq('source_meta->>gmail_id', id);
+  if (lookupError) throw new Error('Could not check for posts already created by this email');
+  const previous = ParseResultSchema.safeParse(ingest.parsed);
+  if (existingRows?.length && !previous.success) {
+    throw new Error('This email already created posts, but its original parse is missing. Review the source email manually.');
+  }
+  const ai = previous.success ? previous.data : await parseEmail({
+    from, subject, body, receivedAt, existingPosts: threadPosts
+  });
+  const completed = indexCompletedEmailRows(existingRows ?? [], ai.posts.length);
+  const savedMatches = ingest.parsed?.matched_post_ids;
+  const matches = ai.posts.map((item, index) => {
+    if (completed.has(index)) return null;
+    if (!Array.isArray(savedMatches)) return matchThreadPost(item, threadPosts);
+    const savedId = savedMatches[index];
+    return savedId ? matchThreadPost({ ...item, existing_post_id: savedId }, threadPosts) : null;
+  });
+  const parsed = {
+    ...ai,
+    matched_post_ids: Array.isArray(savedMatches) ? savedMatches : matches.map(post => post?.id ?? null),
+    matched_post_versions: Array.isArray(ingest.parsed?.matched_post_versions)
+      ? ingest.parsed.matched_post_versions : matches.map(post => post?.updated_at ?? null)
+  };
+  // Persist row order and match decisions before the first side effect.
+  const { error: planError } = await admin.from('email_ingests')
+    .update({ parsed, matched_client_id: clientRow.id }).eq('id', ingest.id);
+  if (planError) throw new Error('Could not save the email processing plan');
+
+  // 4. One email can describe multiple posts (planning table with
+  //    one row per post, numbered briefs, etc.). The AI returns an
+  //    array — we create one staging/calendar post per item. Empty
+  //    array = irrelevant email (out-of-office, calendar invite).
+  if (ai.posts.length === 0) {
+    const { error } = await admin
+      .from('email_ingests')
+      .update({
+        status: 'rejected',
+        parsed,
+        matched_client_id: clientRow.id,
+        error: null
+      })
+      .eq('id', ingest.id);
+    if (error) throw new Error('Could not finalize email processing');
+    result.rejected++;
+    return;
+  }
+
+  const createdPostIds: string[] = [];
+  let lastError: string | null = null;
+  let calendarPostCount = 0;
+  let stagingPostCount = 0;
+  let primaryPostId: string | null = null;
+
+  for (let i = 0; i < ai.posts.length; i++) {
+    const alreadyCreated = completed.get(i);
+    if (alreadyCreated) {
+      createdPostIds.push(alreadyCreated.id);
+      primaryPostId ??= alreadyCreated.id;
+      if (alreadyCreated.status === 'staging') stagingPostCount++;
+      continue;
+    }
+    const item = ai.posts[i];
+    const existingPost = matches[i];
+    if (existingPost) {
+      const patch = buildThreadUpdate(existingPost, item, id, subject);
+      if (patch) {
+        if (parsed.matched_post_versions[i] !== existingPost.updated_at) {
+          lastError = 'A matching post changed after this email was processed. Review the requested change manually.';
+          continue;
+        }
+        const { data: updated, error } = await admin.from('posts').update(patch)
+          .eq('id', existingPost.id).eq('client_id', clientRow.id)
+          .eq('updated_at', existingPost.updated_at).select('id').maybeSingle();
+        if (error || !updated) {
+          lastError = error?.message || 'Post changed during email update; review required';
+          continue;
+        }
+        result.updated++;
+      } else {
+        result.skipped++;
+      }
+      createdPostIds.push(existingPost.id);
+      if (!primaryPostId) primaryPostId = existingPost.id;
+      continue;
+    }
+    const normalizedMentions = normalizeMentionedPeople(
+      {
+        mentioned_internal: item.mentioned_internal,
+        mentioned_client: item.mentioned_client
+      },
+      effectiveFrom
+    );
+    const route = routeEmailPost(item, receivedCalendarDate(receivedAt));
+    const hasDate = !!route.publishDate;
+    const hasTitle = !!item.title;
+
+    // Defensive: if a row has NO date AND the title matches the email
+    // subject (after stripping common reply/forward prefixes), this
+    // is almost certainly a parser regression (the model returned a
+    // single fake post with the subject as the title, instead of an
+    // array of real posts from a planning table). Skip it rather
+    // than creating a confusing staging post that looks like a real
+    // brief but isn't. The real posts from this email — if any —
+    // will have proper titles and dates. This is the safety net
+    // for the 2026-06-16 incident where one Jul 2026 planning email
+    // produced 5 real posts + 1 orphan staging post titled
+    // "Sony PE Social Post Planning Jul 2026".
+    const stripPrefix = (s: string) => s.replace(/^\s*(re|fwd|fw)\s*:\s*/i, '').trim();
+    const titleIsSubject =
+      !!item.title && !!subject &&
+      stripPrefix(item.title).toLowerCase() === stripPrefix(subject).toLowerCase();
+    if (!hasDate && titleIsSubject) {
+      console.warn(
+        `[inbound] skipping suspicious row: title matches email subject ` +
+        `and date is null (gmail_id=${id}, row=${i}, total=${ai.posts.length}, ` +
+        `subject=${JSON.stringify(subject)})`
+      );
+      continue;
+    }
+
+    const itemConfidence = typeof item.confidence === 'number' ? item.confidence : 0.5;
+    const itemWarnings = Array.isArray(item.parse_warnings) ? item.parse_warnings : [];
+    const postStatus = route.status;
+    const routedReason = route.reason;
+
+    const normalizedCategory = normalizeCategories(item.category);
+    const { data: post, error: postErr } = await admin
+      .from('posts')
+      .insert({
+        client_id: clientRow.id,
+        title: item.title || subject || '(untitled)',
+        platform: normalizePlatforms(item.platform, ['IG']),
+        category: normalizedCategory.length > 0 ? normalizedCategory : null,
+        publish_date: route.publishDate,
+        quota_month: null, // Quota follows publish_date, including after rescheduling.
+        // The two date columns from the planning table (Request Date
+        // = copy delivery deadline; Target Launch Date = column the
+        // client wrote in). Useful even when publish_date is null
+        // — gives the human reviewer the delivery deadline.
+        target_launch_date: item.target_launch_date || null,
+        request_date: item.request_date || null,
+        status: postStatus,
+        designer: item.designer || null,
+        copy_writer: item.copy_writer || null,
+        internal_pic: resolveInternalPic(item.internal_pic, from),
+        client_pic: item.client_pic || null,
+        notes: item.notes,
+        source: 'email',
+        source_meta: {
+          ingest_id: ingest.id,
+          from,
+          effective_from: effectiveFrom,
+          subject,
+          gmail_id: id,
+          thread_id: msg.threadId,
+          row_index: i,
+          total_rows: ai.posts.length,
+          mentioned_internal: normalizedMentions.mentioned_internal,
+          mentioned_client: normalizedMentions.mentioned_client,
+          confidence: itemConfidence,
+          parse_warnings: itemWarnings,
+          target_launch_date: item.target_launch_date || null,
+          request_date: item.request_date || null,
+          first_draft_date: item.first_draft_date || null,
+          target_launch_date_raw: item.target_launch_date_raw,
+          launch_date_unresolved: item.launch_date_unresolved,
+          received_date: receivedCalendarDate(receivedAt),
+          publish_date_source: item.launch_date_unresolved ? null : item.target_launch_date ? 'target_launch_date' : 'received_date',
+          missing: !hasDate && !hasTitle
+            ? 'date and title'
+            : !hasDate
+            ? 'publish date'
+            : !hasTitle ? 'title' : null,
+          routed_to: postStatus,
+          routed_reason: routedReason
+        }
+      })
+      .select()
+      .single();
+
+    if (postErr) {
+      lastError = postErr.message;
+      // Keep going — one bad row shouldn't kill the rest of the email
+      continue;
+    }
+    createdPostIds.push(post.id);
+    if (route.publishDate) calendarPostCount++;
+    else stagingPostCount++;
+    if (!primaryPostId) primaryPostId = post.id;
+  }
+
+  // Tag the ingest
+  // Launch dates and received-date fallbacks are both placed on the calendar.
+  const status = lastError || createdPostIds.length === 0
+    ? 'error'
+    : stagingPostCount === 0 ? 'created' : 'rejected';
+  const errMsg = lastError || (createdPostIds.length === 0
+    ? (lastError || `Parsed ${ai.posts.length} post(s) but none inserted`)
+    : stagingPostCount > 0
+    ? `Parsed ${ai.posts.length} post(s); ${stagingPostCount} launch date(s) need verification (in staging)`
+    : null);
+
+  const { error: finalizeError } = await admin
+    .from('email_ingests')
+    .update({
+      status,
+      parsed,
+      matched_client_id: clientRow.id,
+      created_post_id: primaryPostId,
+      error: errMsg
+    })
+    .eq('id', ingest.id);
+
+  if (finalizeError) throw new Error('Could not finalize email processing');
+  if (status === 'error') result.errors++;
+  result.ingested += calendarPostCount;
+  result.rejected += stagingPostCount;
+}
+
+export async function retryFailedEmail(ingestId: string): Promise<'completed' | 'failed' | 'unavailable'> {
+  const admin = createAdminClient();
+  const { data: ingest, error } = await admin.from('email_ingests')
+    .select('id, received_at, raw_payload, parsed').eq('id', ingestId).eq('status', 'error').maybeSingle();
+  if (error) throw error;
+  const gmailId = ingest?.raw_payload?.gmail_id;
+  if (!ingest || typeof gmailId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(gmailId)) return 'unavailable';
+
+  const previousLease = ingest.raw_payload.retry_started_at;
+  if (previousLease && Date.now() - Date.parse(previousLease) < 15 * 60_000) return 'unavailable';
+  const raw = { ...ingest.raw_payload, retry_started_at: new Date().toISOString() };
+  const claim = admin.from('email_ingests').update({ raw_payload: raw })
+    .eq('id', ingestId).eq('status', 'error');
+  const { data: claimed, error: claimError } = await (previousLease == null
+    ? claim.is('raw_payload->>retry_started_at', null)
+    : claim.eq('raw_payload->>retry_started_at', previousLease))
+    .select('id').maybeSingle();
+  if (claimError) throw claimError;
+  if (!claimed) return 'unavailable';
+
+  try {
+    const gmail = google.gmail({ version: 'v1', auth: getAuth() });
+    const msg = await getMessage(gmail, gmailId);
+    const result: PollResult = { scanned: 1, ingested: 0, rejected: 0, errors: 0, skipped: 0, updated: 0 };
+    await processLoggedEmail(admin, ingest, msg, result);
+    return result.errors ? 'failed' : 'completed';
+  } catch (cause) {
+    await recordIngestFailure(admin, ingestId, cause);
+    return 'failed';
+  } finally {
+    const { error: releaseError } = await admin.from('email_ingests').update({
+      raw_payload: { ...raw, retry_started_at: null }
+    }).eq('id', ingestId).eq('raw_payload->>retry_started_at', raw.retry_started_at);
+    if (releaseError) console.error('[inbound] could not release email retry lease');
+  }
+}
+
 export async function pollGmail(): Promise<PollResult> {
   // Concurrency guard: if another poll is in flight, skip this one. This
   // protects against self-pinger / cron / route handler all firing at once.
@@ -314,53 +609,12 @@ export async function pollGmail(): Promise<PollResult> {
     const gmail = google.gmail({ version: 'v1', auth });
     const admin = createAdminClient();
 
-    // Orphan recovery: if the previous poll's process was killed between
-    // inserting into email_ingests (status=pending) and the AI parse +
-    // post insert, the row is left as 'pending' forever. The dedupe check
-    // on gmail_id will then skip the same message on every subsequent
-    // poll, so the post never gets created. This block finds any pending
-    // row older than 5 minutes, deletes it (frees the gmail_id for
-    // re-processing), and rewinds the history pointer to just before
-    // the orphan's historyId so the next history.list call picks it
-    // back up. After re-fetch, the message goes through the full
-    // parse-and-insert path; if it fails again, the row gets a final
-    // status of 'error' with the actual error message, so it's no
-    // longer silent. Added 2026-06-25 after the 2026-06-24 02:50 UTC
-    // Raymond Kwan "Sony DI CX64130" email got stuck in pending for
-    // ~20 hours because the Railway worker restarted mid-parse.
-    const STALE_PENDING_MS = 5 * 60 * 1000;
-    const staleBefore = new Date(Date.now() - STALE_PENDING_MS).toISOString();
-    const { data: staleRows } = await admin
-      .from('email_ingests')
-      .select('id, raw_payload')
-      .eq('status', 'pending')
-      .lt('received_at', staleBefore);
-    if (staleRows && staleRows.length > 0) {
-      let oldestHistoryId: string | null = null;
-      const idsToDelete: string[] = [];
-      for (const row of staleRows) {
-        idsToDelete.push(row.id);
-        const h = (row.raw_payload as any)?.historyId;
-        if (h) {
-          const asNum = Number(h);
-          if (!Number.isNaN(asNum) && (oldestHistoryId === null || asNum < Number(oldestHistoryId))) {
-            oldestHistoryId = String(asNum - 1); // rewind to just before
-          }
-        }
-      }
-      await admin
-        .from('email_ingests')
-        .delete()
-        .in('id', idsToDelete);
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[inbound] orphan recovery: deleted ${idsToDelete.length} stale pending row(s)` +
-        (oldestHistoryId ? `, rewinding historyId to ${oldestHistoryId}` : '')
-      );
-      if (oldestHistoryId) {
-        await setHistoryId(admin, oldestHistoryId);
-      }
-    }
+    // Preserve the parsed plan and any posts already written after an interrupted poll.
+    const staleBefore = new Date(Date.now() - 15 * 60_000).toISOString();
+    const { error: recoveryError } = await admin.from('email_ingests')
+      .update({ status: 'error', error: 'Processing was interrupted. Retry this email.' })
+      .eq('status', 'pending').lt('received_at', staleBefore);
+    if (recoveryError) throw new Error('Could not check for interrupted email ingests');
 
     const startHistoryId = await getHistoryId(admin);
     let newestHistoryId: string | null = startHistoryId;
@@ -400,39 +654,36 @@ export async function pollGmail(): Promise<PollResult> {
     // when a resync returns newest-first inbox results.
     for (const id of ids.sort((a, b) => a.length - b.length || a.localeCompare(b))) {
       result.scanned++;
-      try {
-        // Dedup: skip if we've already logged this Gmail message id.
-        // The DB also has a unique constraint (see migration) but checking
-        // here first saves the AI parse call entirely.
-        const { data: existing } = await admin
-          .from('email_ingests')
-          .select('id')
-          .eq('raw_payload->>gmail_id', id)
-          .limit(1)
-          .maybeSingle();
-        if (existing) {
-          result.skipped++;
-          continue;
-        }
+      // Dedup: skip if we've already logged this Gmail message id.
+      // The DB also has a unique constraint (see migration) but checking
+      // here first saves the AI parse call entirely.
+      const { data: existing, error: dedupeError } = await admin
+        .from('email_ingests')
+        .select('id')
+        .eq('raw_payload->>gmail_id', id)
+        .limit(1)
+        .maybeSingle();
+      if (dedupeError) throw new Error('Could not check whether this email was already logged');
+      if (existing) {
+        result.skipped++;
+        continue;
+      }
 
-        const msg = await getMessage(gmail, id);
-        const from = header(msg.payload?.headers, 'From');
-        const subject = header(msg.payload?.headers, 'Subject');
-        const body = bodyFromPayload(msg.payload);
+      const msg = await getMessage(gmail, id);
+      const from = header(msg.payload?.headers, 'From');
+      const subject = header(msg.payload?.headers, 'Subject');
 
-        // Only supported organization senders may spend model quota or create
-        // calendar records. The original sender inside a forwarded body is still
-        // captured by inferEffectiveFrom(), but cannot authorize ingestion.
-        if (!isTrustedEnvelopeSender(from)) {
-          console.warn(`[inbound] rejected untrusted envelope sender for gmail_id=${id}`);
-          result.rejected++;
-          continue;
-        }
+      // Only supported organization senders may spend model quota or create
+      // calendar records. The original sender inside a forwarded body is still
+      // captured by inferEffectiveFrom(), but cannot authorize ingestion.
+      if (!isTrustedEnvelopeSender(from)) {
+        console.warn(`[inbound] rejected untrusted envelope sender for gmail_id=${id}`);
+        result.rejected++;
+        continue;
+      }
 
-        const effectiveFrom = inferEffectiveFrom(from, body);
-
-        // 1. log raw
-        const { data: ingest, error: logErr } = await admin
+      // Record the message before processing so failures can be recovered.
+      const { data: ingest, error: logErr } = await admin
         .from('email_ingests')
         .insert({
           from_email: from,
@@ -447,228 +698,24 @@ export async function pollGmail(): Promise<PollResult> {
         })
         .select()
         .single();
-      if (logErr) {
-        result.errors++;
+      if (logErr?.code === '23505') {
+        result.skipped++;
         continue;
       }
+      if (logErr || !ingest) throw new Error('Could not log incoming email');
 
-      // 2. parse with AI
       try {
-        // 3. resolve client (v1: only SONY)
-        const { data: clientRow } = await admin
-          .from('clients')
-          .select('id')
-          .eq('slug', 'sony')
-          .single();
-        if (!clientRow) {
-          await admin
-            .from('email_ingests')
-            .update({ status: 'error', error: 'SONY client not found' })
-            .eq('id', ingest.id);
-          result.errors++;
-          continue;
-        }
-
-        const threadPosts = await loadThreadPosts(admin, msg.threadId, subject, clientRow.id);
-        const receivedAt = msg.internalDate ? new Date(Number(msg.internalDate)).toISOString() : ingest.received_at;
-        const ai = await parseEmail({ from, subject, body, receivedAt, existingPosts: threadPosts });
-        // Validate all matches before writing anything. Unknown IDs must never
-        // fall back to inserting a new record.
-        const matches = ai.posts.map(item => matchThreadPost(item, threadPosts));
-
-        // 4. One email can describe multiple posts (planning table with
-        //    one row per post, numbered briefs, etc.). The AI returns an
-        //    array — we create one staging/calendar post per item. Empty
-        //    array = irrelevant email (out-of-office, calendar invite).
-        if (ai.posts.length === 0) {
-          await admin
-            .from('email_ingests')
-            .update({
-              status: 'irrelevant',
-              parsed: ai,
-              matched_client_id: clientRow.id,
-              error: null
-            })
-            .eq('id', ingest.id);
-          result.rejected++;
-          continue;
-        }
-
-        const createdPostIds: string[] = [];
-        let lastError: string | null = null;
-        let calendarPostCount = 0;
-        let stagingPostCount = 0;
-        let primaryPostId: string | null = null;
-
-        for (let i = 0; i < ai.posts.length; i++) {
-          const item = ai.posts[i];
-          const existingPost = matches[i];
-          if (existingPost) {
-            const patch = buildThreadUpdate(existingPost, item, id, subject);
-            if (patch) {
-              const { data: updated, error } = await admin.from('posts').update(patch)
-                .eq('id', existingPost.id).eq('client_id', clientRow.id)
-                .eq('updated_at', existingPost.updated_at).select('id').maybeSingle();
-              if (error || !updated) {
-                lastError = error?.message || 'Post changed during email update; review required';
-                continue;
-              }
-              result.updated++;
-            } else {
-              result.skipped++;
-            }
-            createdPostIds.push(existingPost.id);
-            if (!primaryPostId) primaryPostId = existingPost.id;
-            continue;
-          }
-          const normalizedMentions = normalizeMentionedPeople(
-            {
-              mentioned_internal: item.mentioned_internal,
-              mentioned_client: item.mentioned_client
-            },
-            effectiveFrom
-          );
-          const route = routeEmailPost(item, receivedCalendarDate(receivedAt));
-          const hasDate = !!route.publishDate;
-          const hasTitle = !!item.title;
-
-          // Defensive: if a row has NO date AND the title matches the email
-          // subject (after stripping common reply/forward prefixes), this
-          // is almost certainly a parser regression (the model returned a
-          // single fake post with the subject as the title, instead of an
-          // array of real posts from a planning table). Skip it rather
-          // than creating a confusing staging post that looks like a real
-          // brief but isn't. The real posts from this email — if any —
-          // will have proper titles and dates. This is the safety net
-          // for the 2026-06-16 incident where one Jul 2026 planning email
-          // produced 5 real posts + 1 orphan staging post titled
-          // "Sony PE Social Post Planning Jul 2026".
-          const stripPrefix = (s: string) => s.replace(/^\s*(re|fwd|fw)\s*:\s*/i, '').trim();
-          const titleIsSubject =
-            !!item.title && !!subject &&
-            stripPrefix(item.title).toLowerCase() === stripPrefix(subject).toLowerCase();
-          if (!hasDate && titleIsSubject) {
-            console.warn(
-              `[inbound] skipping suspicious row: title matches email subject ` +
-              `and date is null (gmail_id=${id}, row=${i}, total=${ai.posts.length}, ` +
-              `subject=${JSON.stringify(subject)})`
-            );
-            continue;
-          }
-
-          const itemConfidence = typeof item.confidence === 'number' ? item.confidence : 0.5;
-          const itemWarnings = Array.isArray(item.parse_warnings) ? item.parse_warnings : [];
-          const postStatus = route.status;
-          const routedReason = route.reason;
-
-          const normalizedCategory = normalizeCategories(item.category);
-          const { data: post, error: postErr } = await admin
-            .from('posts')
-            .insert({
-              client_id: clientRow.id,
-              title: item.title || subject || '(untitled)',
-              platform: normalizePlatforms(item.platform, ['IG']),
-              category: normalizedCategory.length > 0 ? normalizedCategory : null,
-              publish_date: route.publishDate,
-              quota_month: null, // Quota follows publish_date, including after rescheduling.
-              // The two date columns from the planning table (Request Date
-              // = copy delivery deadline; Target Launch Date = column the
-              // client wrote in). Useful even when publish_date is null
-              // — gives the human reviewer the delivery deadline.
-              target_launch_date: item.target_launch_date || null,
-              request_date: item.request_date || null,
-              status: postStatus,
-              designer: item.designer || null,
-              copy_writer: item.copy_writer || null,
-              internal_pic: resolveInternalPic(item.internal_pic, from),
-              client_pic: item.client_pic || null,
-              notes: item.notes,
-              source: 'email',
-              source_meta: {
-                ingest_id: ingest.id,
-                from,
-                effective_from: effectiveFrom,
-                subject,
-                gmail_id: id,
-                thread_id: msg.threadId,
-                row_index: i,
-                total_rows: ai.posts.length,
-                mentioned_internal: normalizedMentions.mentioned_internal,
-                mentioned_client: normalizedMentions.mentioned_client,
-                confidence: itemConfidence,
-                parse_warnings: itemWarnings,
-                target_launch_date: item.target_launch_date || null,
-                request_date: item.request_date || null,
-                first_draft_date: item.first_draft_date || null,
-                target_launch_date_raw: item.target_launch_date_raw,
-                launch_date_unresolved: item.launch_date_unresolved,
-                received_date: receivedCalendarDate(receivedAt),
-                publish_date_source: item.launch_date_unresolved ? null : item.target_launch_date ? 'target_launch_date' : 'received_date',
-                missing: !hasDate && !hasTitle
-                  ? 'date and title'
-                  : !hasDate
-                  ? 'publish date'
-                  : !hasTitle ? 'title' : null,
-                routed_to: postStatus,
-                routed_reason: routedReason
-              }
-            })
-            .select()
-            .single();
-
-          if (postErr) {
-            lastError = postErr.message;
-            // Keep going — one bad row shouldn't kill the rest of the email
-            continue;
-          }
-          createdPostIds.push(post.id);
-          if (route.publishDate) calendarPostCount++;
-          else stagingPostCount++;
-          if (!primaryPostId) primaryPostId = post.id;
-        }
-
-        // Tag the ingest
-        // Launch dates and received-date fallbacks are both placed on the calendar.
-        const status = lastError || createdPostIds.length === 0
-          ? 'error'
-          : stagingPostCount === 0 ? 'created' : 'rejected';
-        const errMsg = lastError || (createdPostIds.length === 0
-          ? (lastError || `Parsed ${ai.posts.length} post(s) but none inserted`)
-          : stagingPostCount > 0
-          ? `Parsed ${ai.posts.length} post(s); ${stagingPostCount} launch date(s) need verification (in staging)`
-          : null);
-
-        await admin
-          .from('email_ingests')
-          .update({
-            status,
-            parsed: ai,
-            matched_client_id: clientRow.id,
-            created_post_id: primaryPostId,
-            error: errMsg
-          })
-          .eq('id', ingest.id);
-
-        result.ingested += calendarPostCount;
-        result.rejected += stagingPostCount;
-      } catch (e: any) {
-        await admin
-          .from('email_ingests')
-          .update({ status: 'error', error: e.message })
-          .eq('id', ingest.id);
+        await processLoggedEmail(admin, ingest, msg, result);
+      } catch (error) {
+        await recordIngestFailure(admin, ingest.id, error);
         result.errors++;
       }
-    } catch (e: any) {
-      result.errors++;
     }
-  }
 
-  // Always advance the history pointer to the latest we've seen, even if
-  // some messages errored — otherwise we'd retry them forever.
-  const final = newestHistoryId || profileHistoryId;
-  if (final) await setHistoryId(admin, final);
-
-  return result;
+    // Logged failures are retried from the inbox, independently of the cursor.
+    const final = newestHistoryId || profileHistoryId;
+    if (final) await setHistoryId(admin, final);
+    return result;
   })();
 
   globalThis.__sonyPollInFlight = run;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Post, PostStatus, PostWithPeople, STATUS_LABEL, STATUS_ORDER, CATEGORIES, CATEGORY_LABEL, CATEGORY_GLYPH, PLATFORMS, PLATFORM_GLYPH, formatPublishTime, normalizeCategories, normalizePlatforms, postCategories, normalizeQuotaCount } from '@/lib/types';
 import { getBrowserClient } from '@/lib/supabase/client';
 import { X, Trash2, Sparkles, Mail, Briefcase, Building2, FileText, Check, Loader2, Pen, Type, RotateCcw } from 'lucide-react';
@@ -9,6 +9,8 @@ import { NameInput } from './ui/NameInput';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { normalizeMentionedPeople } from '@/lib/emailParticipants';
 import { DESIGNERS, INTERNAL_PICS, normalizeDesigner, normalizeInternalPic } from '@/lib/assignmentOptions';
+
+import { hongKongDateKey } from '@/lib/calendarDate';
 
 const ALL_STATUSES: PostStatus[] = STATUS_ORDER;
 
@@ -51,7 +53,7 @@ export function PostModal({
   const [publishDate, setPublishDate] = useState<string>(
     post?.publish_date
       ?? initialDate
-      ?? (stagingPost ? '' : new Date().toISOString().slice(0, 10))
+      ?? (post ? '' : hongKongDateKey())
   );
   const [publishTime, setPublishTime] = useState(formatPublishTime(post?.publish_time));
   const publishTimeValid = !publishTime || PUBLISH_TIME_24H.test(publishTime);
@@ -78,6 +80,7 @@ export function PostModal({
   useEffect(() => () => draftAbort.current?.abort(), []);
   const [savedFlash, setSavedFlash] = useState(false);
   const savedPostId = useRef(post?.id);
+  const savedVersion = useRef(post?.updated_at);
   const saveLock = useRef(false);
   const firstFieldRef = useRef<HTMLInputElement>(null);
 
@@ -85,17 +88,105 @@ export function PostModal({
     setTimeout(() => firstFieldRef.current?.focus(), 100);
   }, []);
 
-  // ESC to close
+  const fields = { title, platform, category, publishDate, publishTime, quotaEnabled, quotaCount,
+    targetLaunchDate, requestDate, status, designer, copyWriter, internalPic, clientPic, notes, copyDraft };
+  const baseline = useRef(fields);
+  type Fields = typeof fields;
+  type Recovery = { version?: string; changes: Partial<Fields> };
+  const changes: Partial<Fields> = Object.fromEntries(
+    (Object.keys(fields) as (keyof Fields)[]).filter(key =>
+      JSON.stringify(fields[key]) !== JSON.stringify(baseline.current[key])
+    ).map(key => [key, fields[key]])
+  );
+  const dirty = Object.keys(changes).length > 0;
+  const storageKey = 'sony-post-draft:' + (post?.id ?? 'new');
+  const [recovery, setRecovery] = useState<Recovery | null>(null);
+
+  useEffect(() => {
+    if (!canEdit) return;
+    try {
+      const saved = sessionStorage.getItem(storageKey);
+      if (saved) setRecovery(JSON.parse(saved));
+    } catch { /* Storage may be unavailable. */ }
+  }, [canEdit, storageKey]);
+
+  const clearRecovery = useCallback(() => {
+    try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
+    setRecovery(null);
+  }, [storageKey]);
+
+  const wroteRecovery = useRef(false);
+  const serializedRecovery = JSON.stringify({ version: savedVersion.current, changes });
+  useEffect(() => {
+    if (!canEdit) return;
+    try {
+      if (dirty) {
+        sessionStorage.setItem(storageKey, serializedRecovery);
+        wroteRecovery.current = true;
+      } else if (wroteRecovery.current) {
+        sessionStorage.removeItem(storageKey);
+        wroteRecovery.current = false;
+      }
+    } catch { /* Storage may be unavailable. */ }
+  }, [canEdit, dirty, serializedRecovery, storageKey]);
+
+  useEffect(() => {
+    if (!canEdit || !dirty) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [canEdit, dirty]);
+
+  function restoreDraft() {
+    if (!recovery) return;
+    const restored = { ...fields, ...recovery.changes };
+    setTitle(restored.title);
+    setPlatform(restored.platform);
+    setCategory(restored.category);
+    setPublishDate(restored.publishDate);
+    setPublishTime(restored.publishTime);
+    setQuotaEnabled(restored.quotaEnabled);
+    setQuotaCount(restored.quotaCount);
+    setTargetLaunchDate(restored.targetLaunchDate);
+    setRequestDate(restored.requestDate);
+    setStatus(restored.status);
+    setDesigner(restored.designer);
+    setCopyWriter(restored.copyWriter);
+    setInternalPic(restored.internalPic);
+    setClientPic(restored.clientPic);
+    setNotes(restored.notes);
+    setCopyDraft(restored.copyDraft);
+    setRecovery(null);
+  }
+
+  const requestClose = useCallback(() => {
+    if (saveLock.current || deleting || drafting) return;
+    if (canEdit && dirty) {
+      let recoverable = false;
+      try {
+        sessionStorage.setItem(storageKey, serializedRecovery);
+        recoverable = true;
+      } catch { /* Allow the user to keep editing when recovery cannot be saved. */ }
+      if (!window.confirm(recoverable
+        ? 'Close and keep your unsaved changes as a draft in this tab?'
+        : 'Draft recovery is unavailable. Close and discard your unsaved changes?')) return;
+    }
+    onClose();
+  }, [canEdit, deleting, dirty, drafting, onClose, serializedRecovery, storageKey]);
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
-        onClose();
+        requestClose();
       }
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [requestClose]);
 
   async function save(draftOverride?: string, keepOpen = false) {
     if (!canEdit || saveLock.current || deleting || !publishTimeValid) return;
@@ -140,21 +231,33 @@ export function PostModal({
         copy_draft: draftOverride ?? copyDraft
       };
       if (savedPostId.current) {
-        const { error } = await supabase.from('posts').update(payload).eq('id', savedPostId.current).select('id').single();
+        const update = supabase.from('posts').update(payload).eq('id', savedPostId.current);
+        const { data, error } = await (savedVersion.current
+          ? update.eq('updated_at', savedVersion.current)
+          : update.is('updated_at', null)).select('updated_at').maybeSingle();
         if (error) throw error;
+        if (!data) {
+          setDraftError('This post changed or was removed while you were editing. Close and reopen it to review the latest version and recover your edits.');
+          return;
+        }
+        savedVersion.current = data.updated_at;
       } else {
         const { data: client, error: clientError } = await supabase.from('clients').select('id').eq('slug', 'sony').single();
         if (clientError || !client) throw clientError || new Error('Sony client not found.');
-        const { data: created, error } = await supabase.from('posts').insert({ ...payload, client_id: client.id, source: 'manual' }).select('id').single();
+        const { data: created, error } = await supabase.from('posts').insert({ ...payload, client_id: client.id, source: 'manual' }).select('id, updated_at').single();
         if (error) throw error;
         savedPostId.current = created.id;
+        savedVersion.current = created.updated_at;
       }
       if (draftOverride !== undefined) {
         setCopyDraft(draftOverride);
         if (!keepOpen) setGeneratedDraft(null);
       }
+      baseline.current = { ...fields, status: effectiveStatus, copyDraft: draftOverride ?? copyDraft };
+      setStatus(effectiveStatus);
+      clearRecovery();
       setSavedFlash(true);
-      if (!keepOpen) setTimeout(() => onSaved(), 250);
+      if (!keepOpen) await onSaved();
     } catch {
       setDraftError('Could not save. Your draft is still here; please retry.');
     } finally {
@@ -201,6 +304,7 @@ export function PostModal({
     }
 
     setDeleting(false);
+    clearRecovery();
     await onSaved();
   }
 
@@ -246,7 +350,7 @@ export function PostModal({
   const isMobile = useIsMobile();
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 dark:bg-black/60 flex items-center justify-center p-0 sm:p-4 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-50 bg-black/40 dark:bg-black/60 flex items-center justify-center p-0 sm:p-4 backdrop-blur-sm" onClick={requestClose}>
       <div
         onClick={e => e.stopPropagation()}
         className={`sheet bg-surface text-ink w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col border border-edge-strong shadow-pop ${
@@ -270,7 +374,7 @@ export function PostModal({
           <div className="flex items-center gap-2 shrink-0">
             <Tape status={status} size="md" />
             <button
-              onClick={onClose}
+              onClick={requestClose}
               aria-label="Close"
               className="p-1.5 -mr-1 text-text-mute hover:text-ink hover:bg-surface-muted rounded-md transition">
               <X size={18} />
@@ -278,10 +382,19 @@ export function PostModal({
           </div>
         </div>
 
+        {canEdit && recovery && !dirty && (
+          <div className="px-6 py-3 flex flex-wrap items-center gap-3 text-sm border-b border-edge" role="status">
+            <span className="flex-1">{recovery.version !== savedVersion.current
+              ? 'This draft was based on an older version. Review the restored fields before saving.'
+              : 'You have unsaved changes from your last edit.'}</span>
+            <button type="button" className="underline" onClick={restoreDraft}>Restore draft</button>
+            <button type="button" className="underline" onClick={clearRecovery}>Discard</button>
+          </div>
+        )}
         {/* ─── Body ─── */}
         <div className={`flex-1 overflow-y-auto ${showEmail ? 'grid md:grid-cols-[1.4fr_1fr]' : ''}`}>
           {/* FORM */}
-          <div className="p-4 sm:p-6 space-y-5">
+          <fieldset disabled={saving || deleting} className="min-w-0 p-4 sm:p-6 space-y-5">
               {canEdit && post?.status === 'staging' && (
               <div className="px-3 py-2.5 rounded-md border border-plum/30 bg-plum/5 text-sm flex items-start gap-2.5">
                 <span className="font-mono text-[10px] uppercase tracking-[0.12em] px-2 py-0.5 rounded-full bg-plum text-white shrink-0 mt-0.5">
@@ -610,7 +723,7 @@ export function PostModal({
                 )}
               </Field>
             )}
-          </div>
+          </fieldset>
 
           {/* EMAIL PEEK */}
           {showEmail && (
@@ -685,7 +798,7 @@ export function PostModal({
             </button>
           ) : <span />}
           <div className="flex items-center gap-2">
-            <button onClick={onClose} className="px-4 py-1.5 text-[12px] font-medium text-text-soft hover:text-ink hover:bg-surface rounded-md transition">
+            <button onClick={requestClose} className="px-4 py-1.5 text-[12px] font-medium text-text-soft hover:text-ink hover:bg-surface rounded-md transition">
               {canEdit && !savedFlash ? 'Cancel' : 'Close'}
             </button>
             {canEdit && (

@@ -1,3 +1,5 @@
+import { hongKongDateKey } from '../calendarDate.ts';
+
 export type EmailPostRoute = {
   publishDate: string | null;
   status: 'staging' | 'in_progress' | 'client_review';
@@ -16,7 +18,7 @@ type EmailPostRoutingInput = {
 export function receivedCalendarDate(receivedAt: string): string {
   const date = new Date(receivedAt);
   if (Number.isNaN(date.getTime())) throw new Error('Invalid email received timestamp');
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Hong_Kong', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  return hongKongDateKey(date);
 }
 
 /**

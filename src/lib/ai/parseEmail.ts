@@ -409,7 +409,7 @@ ${JSON.stringify(dateRows)}
 EXISTING THREAD POSTS (match IDs; do not duplicate):\n${JSON.stringify(existingContext)}\n\nFrom: ${input.from}\nSubject: ${input.subject}\n\n${body.slice(0, 14000)}`
       }
     ]
-  });
+  }, { timeout: 75_000, maxRetries: 0 });
   // Anthropic-style response: content is an array of blocks
   const text = msg.content
     .map((b: any) => (b.type === 'text' ? b.text : ''))
